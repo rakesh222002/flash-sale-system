@@ -33,6 +33,22 @@ services:
       timeout: 10s
       retries: 15
 
+  redis:
+      image: redis:8-alpine
+      container_name: flashsale-redis
+      ports:
+        - "6379:6379"
+      command: ["redis-server", "--appendonly", "yes"]
+      volumes:
+        - redis_data:/data
+      healthcheck:
+        test: ["CMD", "redis-cli", "ping"]
+        interval: 5s
+        timeout: 3s
+        retries: 5
+        start_period: 5s
+      restart: unless-stopped
+
   catalog-service:
     build:
       context: .
@@ -43,14 +59,19 @@ services:
         condition: service_healthy
       elasticsearch:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     environment:
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/flashsale
       SPRING_DATASOURCE_USERNAME: master
       SPRING_DATASOURCE_PASSWORD: Welcome1
       SPRING_ELASTICSEARCH_URIS: http://elasticsearch:9200
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_PORT: 6379
     ports:
       - "8080:8080"
 
 volumes:
   pgdata:
   esdata:
+  redis_data:
