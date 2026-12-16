@@ -8,6 +8,8 @@ import com.flash_sale.order_catalog_api.exception.BadRequestException;
 import com.flash_sale.order_catalog_api.exception.OrderNotFoundException;
 import com.flash_sale.order_catalog_api.model.Order;
 import com.flash_sale.order_catalog_api.repository.OrderRepository;
+import com.flash_sale.order_catalog_api.repository.ProductRepository;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
@@ -31,14 +33,27 @@ public class OrderService {
     private static final int USER_ID_MAX_LENGTH = 100;
     private static final Duration ORDER_CACHE_TTL = Duration.ofSeconds(300);
     private static final String PENDING_STATUS = "PENDING";
+    private static final String COMPLETED_STATUS = "COMPLETED";
 
     private final OrderRepository orderRepository;
+    private final ProductRepository productRepository;
     private final StringRedisTemplate redisTemplate;
     private final RedisScript<Long> createOrderScript;
+    private final OrderEventPublisher orderEventPublisher;
+    private final boolean disableCache;
 
-    public OrderService(OrderRepository orderRepository, StringRedisTemplate redisTemplate) {
+    public OrderService(
+            OrderRepository orderRepository,
+            ProductRepository productRepository,
+            StringRedisTemplate redisTemplate,
+            OrderEventPublisher orderEventPublisher,
+            @Value("${app.profile.disable-cache:false}") boolean disableCache
+    ) {
         this.orderRepository = orderRepository;
+        this.productRepository = productRepository;
         this.redisTemplate = redisTemplate;
+        this.orderEventPublisher = orderEventPublisher;
+        this.disableCache = disableCache;
 
         DefaultRedisScript<Long> script = new DefaultRedisScript<>();
         script.setLocation(new ClassPathResource("static/scripts/create_order.lua"));
@@ -46,6 +61,7 @@ public class OrderService {
         this.createOrderScript = script;
     }
 
+    @Transactional
     public BuyOrderResponse buy(BuyOrderRequest request) {
         if (request == null) {
             throw new BadRequestException("Request body is required");
@@ -63,23 +79,42 @@ public class OrderService {
         }
 
         UUID orderId = UUID.randomUUID();
-        Long result = redisTemplate.execute(
-                createOrderScript,
-                List.of("stock:" + request.productId(), "orders:" + orderId),
-                userId
-        );
-        System.out.println("######## Order creation script result: " + result);
-        if (result == null) {
-            throw new IllegalStateException("Order creation script returned no result");
-        }
-        if (result == -1L) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "Insufficient stock");
-        }
-        if (result < 0L) {
-            throw new IllegalStateException("Order creation script returned an unexpected result");
+        String orderStatus = PENDING_STATUS;
+        if (disableCache) {
+            if (productRepository.decrementStockIfAvailable(request.productId()) == 0) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "Insufficient stock");
+            }
+
+            Order order = new Order();
+            order.setId(orderId);
+            order.setUserId(userId);
+            order.setProductId(request.productId());
+            order.setStatus(COMPLETED_STATUS);
+            orderRepository.save(order);
+            orderStatus = COMPLETED_STATUS;
+        } else {
+            Long result = redisTemplate.execute(
+                    createOrderScript,
+                    List.of("stock:" + request.productId(), "orders:" + orderId),
+                    userId
+            );
+            System.out.println("######## Order creation script result: " + result);
+            if (result == null) {
+                throw new IllegalStateException("Order creation script returned no result");
+            }
+            if (result == -1L) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "Insufficient stock");
+            }
+            if (result < 0L) {
+                throw new IllegalStateException("Order creation script returned an unexpected result");
+            }
         }
 
-        return new BuyOrderResponse(orderId, userId, request.productId(), PENDING_STATUS);
+        BuyOrderResponse response = new BuyOrderResponse(orderId, userId, request.productId(), orderStatus);
+        if (!disableCache) {
+            orderEventPublisher.publish(response);
+        }
+        return response;
     }
 
     public Page<OrderResponse> getAll(Pageable pageable) {
